@@ -1,0 +1,1002 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flame Claws</title>
+
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      background: #050505;
+      overflow: hidden;
+      font-family: Arial, sans-serif;
+    }
+
+    #camera {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+    }
+
+    #effects {
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      transform: scaleX(-1);
+      pointer-events: none;
+    }
+
+    .controls {
+      position: fixed;
+      bottom: 25px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 10;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .control-btn {
+      border: 1px solid rgba(255,255,255,.18);
+      background: rgba(15,15,15,.65);
+      color: white;
+      padding: 9px 19px;
+      border-radius: 30px;
+      font-size: 10px;
+      letter-spacing: 2px;
+      font-weight: 600;
+      cursor: pointer;
+      backdrop-filter: blur(15px);
+      transition: .25s;
+    }
+
+    .control-btn:hover {
+      background: rgba(255,100,20,.85);
+      border-color: rgba(255,150,50,.8);
+      box-shadow: 0 0 20px rgba(255,80,0,.35);
+    }
+
+    .control-btn:disabled {
+      opacity: .5;
+      cursor: wait;
+    }
+
+    #stopBtn {
+      display: none;
+    }
+
+    .status-dot {
+      position: fixed;
+      top: 22px;
+      right: 22px;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #555;
+      z-index: 10;
+      box-shadow: 0 0 10px currentColor;
+    }
+
+    .status-dot.active {
+      background: #ff6425;
+      color: #ff6425;
+    }
+
+    #message {
+      position: fixed;
+      bottom: 68px;
+      left: 50%;
+      transform: translateX(-50%);
+      color: rgba(255,255,255,.65);
+      font-size: 10px;
+      letter-spacing: 2px;
+      white-space: nowrap;
+      z-index: 10;
+    }
+
+    #loading {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      color: white;
+      background: #050505;
+      z-index: 20;
+      font-size: 11px;
+      letter-spacing: 3px;
+    }
+
+    .loader {
+      width: 15px;
+      height: 15px;
+      border: 2px solid #444;
+      border-top-color: #ff6a22;
+      border-radius: 50%;
+      animation: spin .7s linear infinite;
+      margin-right: 12px;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+  </style>
+</head>
+
+<body>
+
+  <video id="camera" autoplay playsinline muted></video>
+  <canvas id="effects"></canvas>
+
+  <div id="loading">
+    <div class="loader"></div>
+    LOADING EFFECTS
+  </div>
+
+  <div class="status-dot" id="statusDot"></div>
+
+  <div id="message">SHOW YOUR HAND</div>
+
+  <div class="controls">
+    <button class="control-btn" id="startBtn">START</button>
+    <button class="control-btn" id="stopBtn">STOP</button>
+  </div>
+
+  <script type="module">
+    import {
+      FilesetResolver,
+      HandLandmarker
+    } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+
+    const video = document.getElementById("camera");
+    const canvas = document.getElementById("effects");
+    const ctx = canvas.getContext("2d");
+
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const message = document.getElementById("message");
+    const loading = document.getElementById("loading");
+    const statusDot = document.getElementById("statusDot");
+
+    let handLandmarker = null;
+    let stream = null;
+    let running = false;
+    let animationId = null;
+    let lastVideoTime = -1;
+
+    let particles = [];
+    let flameTime = 0;
+    let squareEnergy = 0;
+
+    const MAX_PARTICLES = 250;
+
+    // Resize canvas
+    function resizeCanvas() {
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+    }
+
+    window.addEventListener("resize", resizeCanvas);
+    resizeCanvas();
+
+    // Initialize hand tracking
+    async function initializeHandTracking() {
+      const vision = await FilesetResolver.forVisionTasks(
+        "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+      );
+
+      const options = {
+        baseOptions: {
+          modelAssetPath:
+            "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+          delegate: "GPU"
+        },
+        runningMode: "VIDEO",
+        numHands: 2,
+        minHandDetectionConfidence: 0.55,
+        minHandPresenceConfidence: 0.55,
+        minTrackingConfidence: 0.55
+      };
+
+      try {
+        handLandmarker = await HandLandmarker.createFromOptions(
+          vision,
+          options
+        );
+      } catch (error) {
+        console.warn("GPU unavailable. Trying CPU...", error);
+
+        options.baseOptions.delegate = "CPU";
+
+        handLandmarker = await HandLandmarker.createFromOptions(
+          vision,
+          options
+        );
+      }
+
+      loading.style.display = "none";
+    }
+
+    // Start camera
+    async function startCamera() {
+      try {
+        startBtn.disabled = true;
+        startBtn.textContent = "LOADING";
+
+        if (!handLandmarker) {
+          await initializeHandTracking();
+        }
+
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: false,
+          video: {
+            facingMode: "user",
+            width: { ideal: 1280 },
+            height: { ideal: 720 }
+          }
+        });
+
+        video.srcObject = stream;
+
+        await new Promise((resolve, reject) => {
+          if (video.readyState >= 1) {
+            resolve();
+          } else {
+            video.addEventListener("loadedmetadata", resolve, {
+              once: true
+            });
+
+            video.addEventListener("error", reject, {
+              once: true
+            });
+          }
+        });
+
+        await video.play();
+
+        running = true;
+        lastVideoTime = -1;
+        particles = [];
+
+        startBtn.style.display = "none";
+        stopBtn.style.display = "block";
+
+        statusDot.classList.add("active");
+        message.textContent = "SHOW YOUR HAND";
+
+        detectHands();
+
+      } catch (error) {
+        console.error(error);
+
+        message.textContent = "CAMERA ERROR - CHECK PERMISSION";
+
+        startBtn.disabled = false;
+        startBtn.textContent = "START";
+        loading.style.display = "none";
+      }
+    }
+
+    // Stop camera
+    function stopCamera() {
+      running = false;
+
+      if (animationId !== null) {
+        cancelAnimationFrame(animationId);
+        animationId = null;
+      }
+
+      if (stream) {
+        stream.getTracks().forEach(track => track.stop());
+        stream = null;
+      }
+
+      video.srcObject = null;
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      particles = [];
+      squareEnergy = 0;
+
+      startBtn.style.display = "block";
+      startBtn.disabled = false;
+      startBtn.textContent = "START";
+
+      stopBtn.style.display = "none";
+
+      statusDot.classList.remove("active");
+      message.textContent = "SHOW YOUR HAND";
+    }
+
+    // Convert landmark to canvas position
+    function point(landmark) {
+      return {
+        x: landmark.x * canvas.width,
+        y: landmark.y * canvas.height
+      };
+    }
+
+    function distance(a, b) {
+      return Math.hypot(b.x - a.x, b.y - a.y);
+    }
+
+    // Get palm center
+    function getPalm(landmarks) {
+      const wrist = point(landmarks[0]);
+      const middle = point(landmarks[9]);
+      const index = point(landmarks[5]);
+      const pinky = point(landmarks[17]);
+
+      const center = {
+        x: (wrist.x + middle.x + index.x + pinky.x) / 4,
+        y: (wrist.y + middle.y + index.y + pinky.y) / 4
+      };
+
+      const palmSize = distance(index, pinky);
+
+      return {
+        center,
+        size: palmSize,
+        landmarks
+      };
+    }
+
+    // Check if two hands are touching / close together
+    function areHandsTouching(handA, handB) {
+      const a = getPalm(handA);
+      const b = getPalm(handB);
+
+      const palmDistance = distance(a.center, b.center);
+
+      // Detect close palm positions
+      const threshold = (a.size + b.size) * 1.65;
+
+      // Also check fingertips
+      const tipsA = [4, 8, 12, 16, 20];
+      const tipsB = [4, 8, 12, 16, 20];
+
+      let closestTipDistance = Infinity;
+
+      tipsA.forEach(i => {
+        tipsB.forEach(j => {
+          const d = distance(
+            point(handA[i]),
+            point(handB[j])
+          );
+
+          closestTipDistance = Math.min(
+            closestTipDistance,
+            d
+          );
+        });
+      });
+
+      return (
+        palmDistance < threshold ||
+        closestTipDistance < (a.size + b.size) * 0.55
+      );
+    }
+
+    // Fire circle around palm
+    function drawFlameCircle(x, y, radius) {
+      const pulse = Math.sin(flameTime * 2) * 5;
+
+      ctx.save();
+
+      const glow = ctx.createRadialGradient(
+        x, y, radius * 0.4,
+        x, y, radius * 1.5
+      );
+
+      glow.addColorStop(0, "rgba(255,90,0,0)");
+      glow.addColorStop(0.65, "rgba(255,65,0,0.12)");
+      glow.addColorStop(1, "rgba(255,25,0,0)");
+
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(x, y, radius * 1.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Main flame ring
+      for (let i = 0; i < 3; i++) {
+        ctx.beginPath();
+
+        ctx.arc(
+          x,
+          y,
+          radius + pulse + i * 5,
+          flameTime * (i % 2 ? -1 : 1),
+          flameTime * (i % 2 ? -1 : 1) + Math.PI * 2
+        );
+
+        ctx.strokeStyle = [
+          "rgba(255,65,0,.9)",
+          "rgba(255,150,20,.75)",
+          "rgba(255,220,100,.5)"
+        ][i];
+
+        ctx.lineWidth = 2.5 - i * .5;
+        ctx.shadowColor = "#ff4500";
+        ctx.shadowBlur = 18;
+        ctx.stroke();
+      }
+
+      // Fire spikes
+      for (let i = 0; i < 24; i++) {
+        const angle =
+          (Math.PI * 2 / 24) * i + flameTime;
+
+        const wave = Math.sin(flameTime * 4 + i) * 8;
+
+        const inner = radius + wave;
+        const outer = inner + 10 + Math.random() * 8;
+
+        ctx.beginPath();
+
+        ctx.moveTo(
+          x + Math.cos(angle) * inner,
+          y + Math.sin(angle) * inner
+        );
+
+        ctx.lineTo(
+          x + Math.cos(angle) * outer,
+          y + Math.sin(angle) * outer
+        );
+
+        ctx.strokeStyle = i % 2
+          ? "rgba(255,100,10,.9)"
+          : "rgba(255,210,70,.9)";
+
+        ctx.lineWidth = 2;
+        ctx.shadowColor = "#ff4500";
+        ctx.shadowBlur = 12;
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    }
+
+    // Draw flame claws
+    function drawClaw(base, tip, index) {
+      const dx = tip.x - base.x;
+      const dy = tip.y - base.y;
+
+      const length = Math.hypot(dx, dy) || 1;
+
+      const nx = dx / length;
+      const ny = dy / length;
+
+      const px = -ny;
+      const py = nx;
+
+      const extension =
+        24 + Math.sin(flameTime * 5 + index) * 5;
+
+      const endX = tip.x + nx * extension;
+      const endY = tip.y + ny * extension;
+
+      const bendX =
+        tip.x + nx * (extension * .6) + px * 7;
+
+      const bendY =
+        tip.y + ny * (extension * .6) + py * 7;
+
+      ctx.save();
+
+      // Outer glow
+      ctx.beginPath();
+      ctx.moveTo(base.x, base.y);
+
+      ctx.quadraticCurveTo(
+        bendX, bendY,
+        endX, endY
+      );
+
+      ctx.strokeStyle = "rgba(255,50,0,.35)";
+      ctx.lineWidth = 15;
+      ctx.lineCap = "round";
+      ctx.shadowColor = "#ff2a00";
+      ctx.shadowBlur = 25;
+      ctx.stroke();
+
+      // Main flame
+      ctx.beginPath();
+      ctx.moveTo(base.x, base.y);
+
+      ctx.quadraticCurveTo(
+        bendX, bendY,
+        endX, endY
+      );
+
+      ctx.strokeStyle = "#ff5a00";
+      ctx.lineWidth = 6;
+      ctx.shadowColor = "#ff4500";
+      ctx.shadowBlur = 20;
+      ctx.stroke();
+
+      // Hot center
+      ctx.beginPath();
+      ctx.moveTo(base.x, base.y);
+
+      ctx.quadraticCurveTo(
+        bendX, bendY,
+        endX, endY
+      );
+
+      ctx.strokeStyle = "#ffe4a0";
+      ctx.lineWidth = 2;
+      ctx.shadowColor = "#ffcc66";
+      ctx.shadowBlur = 10;
+      ctx.stroke();
+
+      // Tip
+      ctx.beginPath();
+      ctx.arc(endX, endY, 3, 0, Math.PI * 2);
+      ctx.fillStyle = "#fff4d0";
+      ctx.shadowColor = "#ff5500";
+      ctx.shadowBlur = 18;
+      ctx.fill();
+
+      ctx.restore();
+    }
+
+    // Draw claws and fire circle on each hand
+    function drawHandClaws(landmarks) {
+      const wrist = point(landmarks[0]);
+      const middleBase = point(landmarks[9]);
+
+      const center = {
+        x: (wrist.x + middleBase.x) / 2,
+        y: (wrist.y + middleBase.y) / 2
+      };
+
+      const palmSize = distance(
+        point(landmarks[5]),
+        point(landmarks[17])
+      );
+
+      const radius = Math.max(35, palmSize * .9);
+
+      drawFlameCircle(center.x, center.y, radius);
+
+      const fingers = [
+        { base: 2, tip: 4 },
+        { base: 5, tip: 8 },
+        { base: 9, tip: 12 },
+        { base: 13, tip: 16 },
+        { base: 17, tip: 20 }
+      ];
+
+      fingers.forEach((finger, index) => {
+        drawClaw(
+          point(landmarks[finger.base]),
+          point(landmarks[finger.tip]),
+          index
+        );
+      });
+
+      addParticles(center.x, center.y, radius);
+    }
+
+    // ------------------------------------------
+    // NEW: TWO HANDS TOUCHING SQUARE EFFECT
+    // ------------------------------------------
+
+    function drawSquareCorner(x, y, angle, size) {
+      ctx.save();
+
+      ctx.translate(x, y);
+      ctx.rotate(angle);
+
+      ctx.beginPath();
+      ctx.moveTo(-size, 0);
+      ctx.lineTo(0, 0);
+      ctx.lineTo(0, size);
+
+      ctx.strokeStyle = "#ffe2a0";
+      ctx.lineWidth = 3;
+      ctx.shadowColor = "#ff5a00";
+      ctx.shadowBlur = 20;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(0, 0, 4, 0, Math.PI * 2);
+      ctx.fillStyle = "#fff3c4";
+      ctx.shadowColor = "#ff4a00";
+      ctx.shadowBlur = 20;
+      ctx.fill();
+
+      ctx.restore();
+    }
+
+    function drawEnergySquare(cx, cy, size) {
+      const pulse = Math.sin(flameTime * 3) * 3;
+      const s = size + pulse;
+
+      const left = cx - s / 2;
+      const right = cx + s / 2;
+      const top = cy - s / 2;
+      const bottom = cy + s / 2;
+
+      ctx.save();
+
+      // Square background aura
+      const aura = ctx.createRadialGradient(
+        cx, cy, 0,
+        cx, cy, s * .9
+      );
+
+      aura.addColorStop(0, "rgba(255,80,0,.13)");
+      aura.addColorStop(.65, "rgba(255,55,0,.06)");
+      aura.addColorStop(1, "rgba(255,40,0,0)");
+
+      ctx.fillStyle = aura;
+      ctx.fillRect(
+        left - 25,
+        top - 25,
+        s + 50,
+        s + 50
+      );
+
+      // Outer square
+      ctx.beginPath();
+      ctx.rect(left, top, s, s);
+
+      ctx.strokeStyle = "rgba(255,75,15,.3)";
+      ctx.lineWidth = 13;
+      ctx.shadowColor = "#ff4000";
+      ctx.shadowBlur = 35;
+      ctx.stroke();
+
+      // Main square
+      ctx.beginPath();
+      ctx.rect(left, top, s, s);
+
+      ctx.strokeStyle = "#ff5a16";
+      ctx.lineWidth = 3;
+      ctx.shadowColor = "#ff4500";
+      ctx.shadowBlur = 22;
+      ctx.stroke();
+
+      // Inner square
+      const inner = s * .78;
+
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(flameTime * .15);
+
+      ctx.beginPath();
+      ctx.rect(-inner / 2, -inner / 2, inner, inner);
+
+      ctx.strokeStyle = "rgba(255,190,90,.55)";
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([8, 8]);
+      ctx.shadowColor = "#ff9c35";
+      ctx.shadowBlur = 12;
+      ctx.stroke();
+
+      ctx.restore();
+
+      ctx.setLineDash([]);
+
+      // Four decorative corners
+      drawSquareCorner(left, top, 0, 18);
+      drawSquareCorner(right, top, Math.PI / 2, 18);
+      drawSquareCorner(right, bottom, Math.PI, 18);
+      drawSquareCorner(left, bottom, -Math.PI / 2, 18);
+
+      // Animated light moving around the four edges
+      const perimeter = s * 4;
+      const progress = (flameTime * 100) % perimeter;
+
+      let lightX, lightY;
+
+      if (progress < s) {
+        lightX = left + progress;
+        lightY = top;
+      } else if (progress < s * 2) {
+        lightX = right;
+        lightY = top + progress - s;
+      } else if (progress < s * 3) {
+        lightX = right - (progress - s * 2);
+        lightY = bottom;
+      } else {
+        lightX = left;
+        lightY = bottom - (progress - s * 3);
+      }
+
+      const movingGlow = ctx.createRadialGradient(
+        lightX, lightY, 0,
+        lightX, lightY, 28
+      );
+
+      movingGlow.addColorStop(0, "#fff5cf");
+      movingGlow.addColorStop(.25, "#ff8b22");
+      movingGlow.addColorStop(1, "rgba(255,65,0,0)");
+
+      ctx.fillStyle = movingGlow;
+      ctx.beginPath();
+      ctx.arc(lightX, lightY, 28, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Central diamond
+      const diamondSize = s * .17;
+
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(Math.PI / 4 + flameTime * .35);
+
+      ctx.beginPath();
+      ctx.rect(
+        -diamondSize / 2,
+        -diamondSize / 2,
+        diamondSize,
+        diamondSize
+      );
+
+      ctx.strokeStyle = "#ffb34d";
+      ctx.lineWidth = 2;
+      ctx.shadowColor = "#ff5500";
+      ctx.shadowBlur = 22;
+      ctx.stroke();
+
+      ctx.restore();
+
+      // Central energy circle
+      const centerRadius = s * .09;
+
+      const centerGlow = ctx.createRadialGradient(
+        cx, cy, 0,
+        cx, cy, centerRadius * 2.5
+      );
+
+      centerGlow.addColorStop(0, "rgba(255,235,180,.9)");
+      centerGlow.addColorStop(.3, "rgba(255,105,15,.5)");
+      centerGlow.addColorStop(1, "rgba(255,50,0,0)");
+
+      ctx.fillStyle = centerGlow;
+      ctx.beginPath();
+      ctx.arc(cx, cy, centerRadius * 2.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Decorative connection lines
+      ctx.beginPath();
+      ctx.moveTo(left, cy);
+      ctx.lineTo(cx - centerRadius, cy);
+
+      ctx.moveTo(cx + centerRadius, cy);
+      ctx.lineTo(right, cy);
+
+      ctx.moveTo(cx, top);
+      ctx.lineTo(cx, cy - centerRadius);
+
+      ctx.moveTo(cx, cy + centerRadius);
+      ctx.lineTo(cx, bottom);
+
+      ctx.strokeStyle = "rgba(255,155,60,.55)";
+      ctx.lineWidth = 1;
+      ctx.shadowColor = "#ff5500";
+      ctx.shadowBlur = 10;
+      ctx.stroke();
+
+      ctx.restore();
+
+      // Square particles
+      addSquareParticles(left, right, top, bottom);
+    }
+
+    // Particles around the square
+    function addSquareParticles(left, right, top, bottom) {
+      if (particles.length >= MAX_PARTICLES) return;
+      if (Math.random() > .55) return;
+
+      const side = Math.floor(Math.random() * 4);
+
+      let x, y;
+
+      if (side === 0) {
+        x = left + Math.random() * (right - left);
+        y = top;
+      } else if (side === 1) {
+        x = right;
+        y = top + Math.random() * (bottom - top);
+      } else if (side === 2) {
+        x = left + Math.random() * (right - left);
+        y = bottom;
+      } else {
+        x = left;
+        y = top + Math.random() * (bottom - top);
+      }
+
+      particles.push({
+        x: x + (Math.random() - .5) * 12,
+        y: y + (Math.random() - .5) * 12,
+        vx: (Math.random() - .5) * 2,
+        vy: (Math.random() - .5) * 2,
+        size: Math.random() * 3 + 1,
+        life: 1,
+        color: Math.random() > .5 ? "#ff4a00" : "#ffcc55"
+      });
+    }
+
+    // Fire particles around palms
+    function addParticles(x, y, radius) {
+      if (particles.length >= MAX_PARTICLES) return;
+      if (Math.random() > .45) return;
+
+      const angle = Math.random() * Math.PI * 2;
+      const d = radius * (.6 + Math.random() * .8);
+
+      particles.push({
+        x: x + Math.cos(angle) * d,
+        y: y + Math.sin(angle) * d,
+        vx: (Math.random() - .5) * 1.8,
+        vy: -Math.random() * 2.5 - .5,
+        size: Math.random() * 3 + 1,
+        life: 1,
+        color: Math.random() > .5 ? "#ff4a00" : "#ffcc55"
+      });
+    }
+
+    // Draw all particles
+    function drawParticles() {
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i];
+
+        p.x += p.vx;
+        p.y += p.vy;
+        p.life -= .025;
+        p.size *= .985;
+
+        ctx.save();
+
+        ctx.globalAlpha = Math.max(0, p.life);
+
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
+
+        ctx.fillStyle = p.color;
+        ctx.shadowColor = "#ff4500";
+        ctx.shadowBlur = 15;
+        ctx.fill();
+
+        ctx.restore();
+
+        if (p.life <= 0) {
+          particles.splice(i, 1);
+        }
+      }
+    }
+
+    // Main detection loop
+    function detectHands() {
+      if (!running) return;
+
+      animationId = requestAnimationFrame(detectHands);
+
+      if (
+        video.readyState < 2 ||
+        video.currentTime === lastVideoTime
+      ) {
+        return;
+      }
+
+      lastVideoTime = video.currentTime;
+
+      flameTime += .035;
+
+      const results = handLandmarker.detectForVideo(
+        video,
+        performance.now()
+      );
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      const hands = results.landmarks || [];
+
+      // Draw each hand's fire effects
+      if (hands.length > 0) {
+        hands.forEach(landmarks => {
+          drawHandClaws(landmarks);
+        });
+      }
+
+      // TWO HANDS DETECTED
+      if (hands.length >= 2) {
+        const handA = hands[0];
+        const handB = hands[1];
+
+        const palmA = getPalm(handA);
+        const palmB = getPalm(handB);
+
+        const middleX =
+          (palmA.center.x + palmB.center.x) / 2;
+
+        const middleY =
+          (palmA.center.y + palmB.center.y) / 2;
+
+        const handDistance = distance(
+          palmA.center,
+          palmB.center
+        );
+
+        // Activate square when the two hands are close
+        if (areHandsTouching(handA, handB)) {
+          squareEnergy = Math.min(1, squareEnergy + .12);
+
+          const squareSize = Math.max(
+            90,
+            Math.min(
+              300,
+              (palmA.size + palmB.size) * 1.55
+            )
+          );
+
+          const animatedSize =
+            squareSize * (.75 + squareEnergy * .25);
+
+          drawEnergySquare(
+            middleX,
+            middleY,
+            animatedSize
+          );
+
+          message.textContent = "TWO HANDS ENERGY ACTIVATED";
+
+        } else {
+          squareEnergy = Math.max(0, squareEnergy - .1);
+
+          message.textContent = "BRING YOUR HANDS TOGETHER";
+        }
+
+      } else {
+        squareEnergy = Math.max(0, squareEnergy - .12);
+
+        if (hands.length === 1) {
+          message.textContent = "SHOW YOUR SECOND HAND";
+        } else {
+          message.textContent = "SHOW YOUR HAND";
+        }
+      }
+
+      drawParticles();
+    }
+
+    // Events
+    startBtn.addEventListener("click", startCamera);
+    stopBtn.addEventListener("click", stopCamera);
+
+    window.addEventListener("beforeunload", () => {
+      if (stream) {
+        stream.getTracks().forEach(track => track.stop());
+      }
+
+      if (handLandmarker) {
+        handLandmarker.close();
+      }
+    });
+
+    // Initial loading
+    initializeHandTracking().catch(error => {
+      console.error("Model loading error:", error);
+
+      loading.textContent = "PLEASE REFRESH AND TRY AGAIN";
+    });
+  </script>
+
+</body>
+</html>
